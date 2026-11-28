@@ -4,7 +4,7 @@
  * 各资源模块加载时向 router 注册路由；本文件只负责 CORS / 错误兜底 / 响应加工。
  */
 import { match } from './router.js';
-import { fail, withCors, corsHeaders } from '../lib.js';
+import { fail, withCors, corsHeaders, ensureAttachmentSchema } from '../lib.js';
 
 import './frontend.js';
 import './messages.js';
@@ -13,6 +13,7 @@ import './v1.js';
 import './admin.js';
 
 export async function handleApi(request, env, ctx, url) {
+  await ensureAttachmentSchema(env);
   if (request.method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: corsHeaders(request, env) });
   }

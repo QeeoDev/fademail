@@ -5,7 +5,10 @@
  */
 import { add } from './router.js';
 import { allowedDomains, createMailbox, pubMailbox } from './common.js';
-import { json, fail, clamp, nowSec, rateLimit, sha256Hex, clientIp } from '../lib.js';
+import {
+  json, fail, clamp, nowSec, rateLimit, sha256Hex, clientIp,
+  attachmentKeysForMailbox, deleteAttachmentObjects,
+} from '../lib.js';
 
 async function requireApiKey(request, env) {
   const auth = request.headers.get('authorization') || '';
@@ -61,6 +64,7 @@ add('DELETE', '/api/v1/mailboxes/:address', async ({ request, env, params }) =>
       .bind(params.address.toLowerCase())
       .first();
     if (!mb) return fail('邮箱不存在', 404);
+    const keys = await attachmentKeysForMailbox(env, mb.id);
     await env.DB.batch([
       env.DB.prepare(
         'DELETE FROM attachments WHERE message_id IN (SELECT id FROM messages WHERE mailbox_id = ?)',
@@ -68,6 +72,7 @@ add('DELETE', '/api/v1/mailboxes/:address', async ({ request, env, params }) =>
       env.DB.prepare('DELETE FROM messages WHERE mailbox_id = ?').bind(mb.id),
       env.DB.prepare('DELETE FROM mailboxes WHERE id = ?').bind(mb.id),
     ]);
+    await deleteAttachmentObjects(env, keys);
     return json({ ok: true });
   }));
 

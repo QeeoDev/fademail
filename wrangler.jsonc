@@ -31,6 +31,13 @@
       "database_id": "00000000-0000-0000-0000-000000000000" // 改成你的：D1 Database ID
     }
   ],
+  // 邮件附件只存 R2，D1 只存元数据
+  "r2_buckets": [
+    {
+      "binding": "ATTACHMENTS",
+      "bucket_name": "fademail-attachments" // 改成你的：R2 桶名，需先 wrangler r2 bucket create
+    }
+  ],
   "observability": {
     "enabled": true,
     "head_sampling_rate": 1

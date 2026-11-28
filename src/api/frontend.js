@@ -10,7 +10,7 @@ import {
 } from './common.js';
 import {
   json, fail, clamp, nowSec, clientIp, rateLimit, hashPassword, safeEqual,
-  randomHex, siteUrl, cleanText, logEvent,
+  randomHex, siteUrl, cleanText, logEvent, attachmentKeysForMailbox, deleteAttachmentObjects,
 } from '../lib.js';
 
 /* ------------------------------- 站点配置 -------------------------------- */
@@ -112,6 +112,7 @@ add('DELETE', '/api/mailboxes/:id', async ({ request, env, params, url }) => {
   const stat = await env.DB.prepare('SELECT COUNT(*) AS n FROM messages WHERE mailbox_id = ?')
     .bind(mb.id).first();
   const count = stat?.n || 0;
+  const keys = await attachmentKeysForMailbox(env, mb.id);
   // 用子查询避免把消息 id 拼进 SQL（D1 单查询最多 100 个绑定参数）
   await env.DB.batch([
     env.DB.prepare(
@@ -120,6 +121,7 @@ add('DELETE', '/api/mailboxes/:id', async ({ request, env, params, url }) => {
     env.DB.prepare('DELETE FROM messages WHERE mailbox_id = ?').bind(mb.id),
     env.DB.prepare('DELETE FROM mailboxes WHERE id = ?').bind(mb.id),
   ]);
+  await deleteAttachmentObjects(env, keys);
   await logEvent(env, 'mailbox.burn', mb.address, `messages=${count}`, clientIp(request));
   return json({ ok: true });
 });
@@ -194,6 +196,7 @@ add('DELETE', '/api/mailboxes/:id/messages', async ({ request, env, params, url 
   const stat = await env.DB.prepare('SELECT COUNT(*) AS n FROM messages WHERE mailbox_id = ?')
     .bind(mailbox.id).first();
   const count = stat?.n || 0;
+  const keys = await attachmentKeysForMailbox(env, mailbox.id);
   await env.DB.batch([
     env.DB.prepare(
       'DELETE FROM attachments WHERE message_id IN (SELECT id FROM messages WHERE mailbox_id = ?)',
@@ -201,6 +204,7 @@ add('DELETE', '/api/mailboxes/:id/messages', async ({ request, env, params, url 
     env.DB.prepare('DELETE FROM messages WHERE mailbox_id = ?').bind(mailbox.id),
     env.DB.prepare('UPDATE mailboxes SET msg_count = 0 WHERE id = ?').bind(mailbox.id),
   ]);
+  await deleteAttachmentObjects(env, keys);
   return json({ ok: true, removed: count });
 });
 

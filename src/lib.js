@@ -190,15 +190,67 @@ export async function rateLimit(env, key, limit, windowSec) {
   }
 }
 
+/* ------------------------------ 附件 R2 辅助 ------------------------------ */
+
+let attachmentSchemaReady = false;
+
+/** 老库补 r2_key；新建库由 schema.sql 直接带列 */
+export async function ensureAttachmentSchema(env) {
+  if (attachmentSchemaReady) return;
+  try {
+    const row = await env.DB.prepare(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'attachments'",
+    ).first();
+    if (row && row.sql && row.sql.indexOf('r2_key') < 0) {
+      await env.DB.prepare('ALTER TABLE attachments ADD COLUMN r2_key TEXT').run();
+    }
+    attachmentSchemaReady = true;
+  } catch (e) {
+    console.error('[schema] attachments r2_key', e && e.message);
+  }
+}
+
+export async function deleteAttachmentObjects(env, keys) {
+  for (const key of new Set((keys || []).filter(Boolean))) {
+    try { await env.ATTACHMENTS.delete(key); } catch (e) {
+      console.error('[attachments] r2 delete', key, e && e.message);
+    }
+  }
+}
+
+export async function attachmentKeysForMailbox(env, mailboxId) {
+  await ensureAttachmentSchema(env);
+  const rows = await env.DB.prepare(
+    `SELECT a.r2_key FROM attachments a
+     JOIN messages m ON m.id = a.message_id
+     WHERE m.mailbox_id = ? AND a.r2_key IS NOT NULL`,
+  ).bind(mailboxId).all().catch(() => ({ results: [] }));
+  return (rows.results || []).map((r) => r.r2_key).filter(Boolean);
+}
+
+export async function attachmentKeysForMessage(env, messageId) {
+  await ensureAttachmentSchema(env);
+  const rows = await env.DB.prepare(
+    'SELECT r2_key FROM attachments WHERE message_id = ? AND r2_key IS NOT NULL',
+  ).bind(messageId).all().catch(() => ({ results: [] }));
+  return (rows.results || []).map((r) => r.r2_key).filter(Boolean);
+}
+
 /* -------------------------------- 过期清理 -------------------------------- */
 
 export async function purgeExpired(env) {
+  await ensureAttachmentSchema(env);
   const now = nowSec();
   const expired = await env.DB.prepare('SELECT id FROM mailboxes WHERE expires_at <= ? LIMIT 500')
     .bind(now)
     .all();
   const ids = expired.results.map((r) => r.id);
   if (!ids.length) {
+    const orphan = await env.DB.prepare(
+      `SELECT r2_key FROM attachments WHERE r2_key IS NOT NULL
+       AND message_id NOT IN (SELECT id FROM messages)`,
+    ).all().catch(() => ({ results: [] }));
+    await deleteAttachmentObjects(env, (orphan.results || []).map((r) => r.r2_key));
     await env.DB.batch([
       env.DB.prepare('DELETE FROM rate_limits WHERE window_start < ?').bind(now - 86400),
       env.DB.prepare(
@@ -219,6 +271,11 @@ export async function purgeExpired(env) {
       .bind(...part)
       .first();
     messages += stat?.n || 0;
+    const keys = await env.DB.prepare(
+      `SELECT a.r2_key FROM attachments a
+       JOIN messages m ON m.id = a.message_id
+       WHERE m.mailbox_id IN (${placeholders}) AND a.r2_key IS NOT NULL`,
+    ).bind(...part).all().catch(() => ({ results: [] }));
     await env.DB.batch([
       env.DB.prepare(
         `DELETE FROM attachments WHERE message_id IN (
@@ -228,9 +285,15 @@ export async function purgeExpired(env) {
       env.DB.prepare(`DELETE FROM messages WHERE mailbox_id IN (${placeholders})`).bind(...part),
       env.DB.prepare(`DELETE FROM mailboxes WHERE id IN (${placeholders})`).bind(...part),
     ]);
+    await deleteAttachmentObjects(env, (keys.results || []).map((r) => r.r2_key));
   }
 
   // 顺带清理过期的限流记录、孤儿附件与过旧事件
+  const orphan = await env.DB.prepare(
+    `SELECT r2_key FROM attachments WHERE r2_key IS NOT NULL
+     AND message_id NOT IN (SELECT id FROM messages)`,
+  ).all().catch(() => ({ results: [] }));
+  await deleteAttachmentObjects(env, (orphan.results || []).map((r) => r.r2_key));
   await env.DB.batch([
     env.DB.prepare('DELETE FROM rate_limits WHERE window_start < ?').bind(now - 86400),
     env.DB.prepare(

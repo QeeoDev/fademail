@@ -13,6 +13,7 @@ import {
   json, fail, nowSec, clamp, cleanText, safeEqual, rateLimit, clientIp,
   randomId, randomHex, randomStr, sha256Hex, hashPassword, logEvent, truncateBytes,
   signAdminSession, verifyAdminSession, ADMIN_COOKIE, siteUrl, purgeExpired,
+  attachmentKeysForMailbox, deleteAttachmentObjects,
 } from '../lib.js';
 
 /* ------------------------------- 会话与鉴权 ------------------------------- */
@@ -457,6 +458,7 @@ add('DELETE', '/api/admin/mailboxes/:id', async ({ request, env, params }) =>
     const stat = await env.DB.prepare('SELECT COUNT(*) AS n FROM messages WHERE mailbox_id = ?')
       .bind(mb.id).first();
     const count = stat?.n || 0;
+    const keys = await attachmentKeysForMailbox(env, mb.id);
     await env.DB.batch([
       env.DB.prepare(
         'DELETE FROM attachments WHERE message_id IN (SELECT id FROM messages WHERE mailbox_id = ?)',
@@ -464,6 +466,7 @@ add('DELETE', '/api/admin/mailboxes/:id', async ({ request, env, params }) =>
       env.DB.prepare('DELETE FROM messages WHERE mailbox_id = ?').bind(mb.id),
       env.DB.prepare('DELETE FROM mailboxes WHERE id = ?').bind(mb.id),
     ]);
+    await deleteAttachmentObjects(env, keys);
     await logEvent(env, 'admin.mailbox.delete', mb.address, `messages=${count}`, clientIp(request));
     return json({ ok: true, removed: count });
   }, { mutating: true }));

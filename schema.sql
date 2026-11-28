@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS attachments (
   mime        TEXT NOT NULL,
   size        INTEGER NOT NULL,
   content     TEXT,
+  r2_key      TEXT,
   truncated   INTEGER NOT NULL DEFAULT 0,
   content_id  TEXT
 );

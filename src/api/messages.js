@@ -7,7 +7,7 @@ import { add } from './router.js';
 import { readAccessKey, checkMailboxAccess } from './common.js';
 import {
   json, fail, nowSec, rateLimit, clientIp, safeEqual, sanitizeEmailHtml, isInlineSafeImage,
-  signMailboxToken, verifyMailboxToken,
+  signMailboxToken, verifyMailboxToken, attachmentKeysForMessage, deleteAttachmentObjects,
 } from '../lib.js';
 
 /** 邮件 + 所属邮箱的访问信息（一次 JOIN，避免多跑一次查询） */
@@ -89,12 +89,14 @@ add('DELETE', '/api/messages/:id', async ({ request, env, params, url }) => {
   if (m.mb_expires <= nowSec()) return fail('邮件已随邮箱销毁', 410);
   const denied = checkMailboxAccess(request, url, { access_key: m.mb_key });
   if (denied) return denied;
+  const keys = await attachmentKeysForMessage(env, params.id);
   await env.DB.batch([
     env.DB.prepare('DELETE FROM attachments WHERE message_id = ?').bind(params.id),
     env.DB.prepare('DELETE FROM messages WHERE id = ?').bind(params.id),
     env.DB.prepare('UPDATE mailboxes SET msg_count = MAX(0, msg_count - 1) WHERE id = ?')
       .bind(m.mailbox_id),
   ]);
+  await deleteAttachmentObjects(env, keys);
   return json({ ok: true });
 });
 
@@ -149,7 +151,7 @@ add('GET', '/api/messages/:id/html', async ({ request, env, params, url }) => {
   // 内嵌图片（cid:xxx）改写为可访问的绝对地址，沙箱内也能显示
   if (m.body_html) {
     const inline = await env.DB.prepare(
-      'SELECT id, content_id FROM attachments WHERE message_id = ? AND content_id IS NOT NULL AND content IS NOT NULL',
+      'SELECT id, content_id FROM attachments WHERE message_id = ? AND content_id IS NOT NULL AND (r2_key IS NOT NULL OR content IS NOT NULL)',
     )
       .bind(params.id)
       .all();
@@ -222,19 +224,31 @@ add('GET', '/api/attachments/:id', async ({ request, env, params, url }) => {
   const rl = await rateLimit(env, `att:${clientIp(request)}`, 300, 60);
   if (!rl.allowed) return new Response('下载过于频繁', { status: 429 });
 
-  if (!a.content) return new Response('附件未保存（超出容量限制）', { status: 410 });
-  const bytes = Uint8Array.from(atob(a.content), (c) => c.charCodeAt(0));
+  if (!a.r2_key && !a.content) return new Response('附件未保存（超出容量限制）', { status: 410 });
+  let body;
+  let length = 0;
+  if (a.r2_key) {
+    const obj = await env.ATTACHMENTS.get(a.r2_key).catch(() => null);
+    if (!obj) return new Response('附件不存在', { status: 404 });
+    body = obj.body;
+    length = a.size || obj.size || 0;
+  } else {
+    // 兼容极老的 D1 base64 附件；新附件只写 R2
+    const bytes = Uint8Array.from(atob(a.content), (c) => c.charCodeAt(0));
+    body = bytes;
+    length = bytes.byteLength;
+  }
   const ascii = (a.filename || 'file').replace(/[^\x20-\x7e]/g, '_').replace(/["\\']/g, '_');
   // RFC 5987 的 ext-value 里单引号是分隔符，必须编码，否则还能拼出畸形头
   const utf8Name = encodeURIComponent(a.filename || 'file').replace(/'/g, '%27').replace(/\(/g, '%28').replace(/\)/g, '%29');
   // 只有位图允许内联；SVG / HTML 一律强制下载，避免在本站 origin 里执行脚本
   const inline = url.searchParams.get('inline') === '1' && isInlineSafeImage(a.mime);
   const safeMime = inline ? a.mime : 'application/octet-stream';
-  return new Response(bytes, {
+  return new Response(body, {
     headers: {
       'content-type': safeMime,
       'content-disposition': `${inline ? 'inline' : 'attachment'}; filename="${ascii}"; filename*=UTF-8''${utf8Name}`,
-      'content-length': String(bytes.byteLength),
+      'content-length': String(length),
       'cache-control': 'private, no-store',
       'x-content-type-options': 'nosniff',
       'content-security-policy': "default-src 'none'; sandbox",

@@ -49,6 +49,7 @@
 | Cloudflare 账号 | 免费注册一个 | ✅ |
 | 一个域名 | 托管在 Cloudflare（收信 + 站点入口全靠它） | ✅ |
 | D1 数据库 | 面板点几下创建，复制 Database ID | ✅ |
+| R2 桶 | 存邮件附件；D1 只存附件元数据 | ✅ |
 | Node.js | 本地 >= 20 | ⚠️ 只有方式二需要 |
 | 一双手 + 一杯奶茶 | 跟着教程一步步来 | ✅ |
 
@@ -122,7 +123,10 @@ cp .dev.vars.example .dev.vars
 # 5. 登录 Cloudflare
 npx wrangler login
 
-# 6. 远程建表（只需一次；schema 全是 IF NOT EXISTS，手滑多跑也无害）
+# 6. 创建附件 R2 桶（只需一次；邮件附件只存 R2，D1 只存元数据）
+npx wrangler r2 bucket create fademail-attachments
+
+# 7. 远程建表（只需一次；schema 全是 IF NOT EXISTS，手滑多跑也无害）
 npm run db:init:remote
 
 # 7. 配 Secret
@@ -255,7 +259,9 @@ npm run smoke                                 # 接口 / 安全 / 后台冒烟�
               Worker email() ← postal-mime 解析
                         │
                         ▼
-                 D1（mailboxes / messages / attachments）
+          D1（mailboxes / messages / 附件元数据）
+                        │
+                        └──▶ R2（邮件附件正文）
                         ▲
    浏览器 ──HTTPS──▶ Worker fetch() ──▶ 静态资源 + /api/*
                         │
@@ -267,7 +273,7 @@ npm run smoke                                 # 接口 / 安全 / 后台冒烟�
 src/index.js    入口：路由分发 / email / scheduled
 src/gate.js     站点门禁：访问密码 + 签名 Cookie
 src/api.js      REST API（前台 + /api/v1 + 管理端）
-src/email.js    收信、MIME 解析、附件落库
+src/email.js    收信、MIME 解析、附件写入 R2
 src/lib.js      限流、PBKDF2、HMAC、过期清理
 public/         前端（原生 JS 单页，无构建）
 schema.sql      D1 表结构
