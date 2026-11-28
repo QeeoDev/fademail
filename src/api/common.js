@@ -5,7 +5,7 @@
  * 被前端 API、开放 API v1、管理端共同复用。
  */
 import {
-  fail, nowSec, randomStr, randomId, hashPassword, safeEqual, recoveryKey, clamp,
+  fail, nowSec, randomStr, randomId, randomHex, hashPassword, safeEqual, clamp,
   cleanText, LOCAL_RE, RESERVED, logEvent,
 } from '../lib.js';
 
@@ -51,20 +51,31 @@ export async function writeSetting(env, k, v) {
 
 /* ------------------------------- 管理账号 --------------------------------- */
 
-const DEFAULT_ADMIN = { username: 'admin', password: '123456' };
+const DEFAULT_ADMIN_USERNAME = 'admin';
 
-/** 首次访问时创建默认管理员，之后就一直用库里的账号 */
+/**
+ * 首次访问时创建管理员：
+ * - 优先使用 ADMIN_INITIAL_PASSWORD Secret；
+ * - 未配置则生成一次性随机密码，并打印到 Worker 日志（只出现一次）；
+ * - 无论哪种方式，must_change=1，服务端在改密前拒绝除账号接口外的管理操作。
+ */
 export async function ensureAdminAccount(env) {
   const row = await env.DB.prepare('SELECT * FROM admin_accounts WHERE id = 1').first();
   if (row) return row;
-  const salt = randomId(16);
-  const hash = await hashPassword(DEFAULT_ADMIN.password, salt);
+
+  const configured = String(env.ADMIN_INITIAL_PASSWORD || '').trim();
+  const password = configured.length >= 8 ? configured : randomId(24);
+  const salt = randomHex(16);
+  const hash = await hashPassword(password, salt);
   try {
     await env.DB.prepare(
       'INSERT INTO admin_accounts (id, username, pw_salt, pw_hash, must_change, updated_at) VALUES (1, ?, ?, ?, 1, ?)',
     )
-      .bind(DEFAULT_ADMIN.username, salt, hash, nowSec())
+      .bind(DEFAULT_ADMIN_USERNAME, salt, hash, nowSec())
       .run();
+    if (configured.length < 8) {
+      console.warn('[admin] initial password generated, set ADMIN_INITIAL_PASSWORD to avoid this:', password);
+    }
   } catch { /* 并发插入忽略 */ }
   return env.DB.prepare('SELECT * FROM admin_accounts WHERE id = 1').first();
 }
@@ -98,13 +109,9 @@ export function pubMailbox(mb, { withKey = false } = {}) {
   return data;
 }
 
-/** 从请求头或查询串里取邮箱访问密钥 */
-export function readAccessKey(request, url) {
-  return (
-    request.headers.get('x-mailbox-key') ||
-    (url && url.searchParams.get('k')) ||
-    ''
-  ).trim();
+/** 只从请求头取邮箱访问密钥：长期密钥不再放进 URL/查询串 */
+export function readAccessKey(request) {
+  return (request.headers.get('x-mailbox-key') || '').trim();
 }
 
 /**
@@ -113,7 +120,7 @@ export function readAccessKey(request, url) {
  */
 export function checkMailboxAccess(request, url, mb) {
   if (!mb.access_key) return null;
-  const key = readAccessKey(request, url);
+  const key = readAccessKey(request);
   if (!key) return fail('该邮箱已启用访问保护，请用创建它的浏览器打开，或通过密码找回', 403, { 'x-fm-code': 'key-required' });
   if (!safeEqual(key, mb.access_key)) return fail('访问密钥不正确', 403, { 'x-fm-code': 'key-invalid' });
   return null;
@@ -146,8 +153,13 @@ export async function createMailbox(env, opts = {}) {
   const domain = (opts.domain || domains[0]).toString().trim().toLowerCase();
   if (!domains.includes(domain)) return { error: '不支持该域名后缀', status: 400 };
 
-  const maxTtl = clamp(parseInt(env.MAX_TTL_HOURS || '720', 10), 1, 8760);
-  const ttl = clamp(parseInt(opts.ttlHours, 10) || parseInt(env.DEFAULT_TTL_HOURS || '24', 10), 1, maxTtl);
+  const conf = await readSettings(env);
+  const maxTtl = clamp(parseInt(conf.maxTtl ?? env.MAX_TTL_HOURS ?? '720', 10), 1, 8760);
+  const ttl = clamp(
+    parseInt(opts.ttlHours, 10) || parseInt(conf.defaultTtl ?? env.DEFAULT_TTL_HOURS ?? '24', 10),
+    1,
+    maxTtl,
+  );
 
   let local = (opts.local || '').toString().trim().toLowerCase();
   const wanted = !!local;
@@ -157,19 +169,15 @@ export async function createMailbox(env, opts = {}) {
   }
 
   const password = (opts.password || '').toString();
-  if (password && (password.length < 6 || password.length > 64)) {
-    return { error: '密码长度需为 6-64 位', status: 400 };
-  }
-  if (password && (await passwordTaken(env, password))) {
-    return { error: '该密码已被其他邮箱使用，请更换一个', status: 409 };
+  if (password && (password.length < 8 || password.length > 64)) {
+    return { error: '密码长度需为 8-64 位', status: 400 };
   }
 
   const now = nowSec();
-  let salt = '', hash = '', rkey = null;
+  let salt = '', hash = '';
   if (password) {
-    salt = randomId(16);
+    salt = randomHex(16);
     hash = await hashPassword(password, salt);
-    rkey = await recoveryKey(env, password);
   }
 
   const note = cleanText(opts.note, 80);
@@ -186,10 +194,10 @@ export async function createMailbox(env, opts = {}) {
     const accessKey = randomId(40);
     try {
       await env.DB.prepare(
-        `INSERT INTO mailboxes (id, address, local_part, domain, note, pw_salt, pw_hash, recovery_key, access_key, created_at, expires_at, last_seen_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO mailboxes (id, address, local_part, domain, note, pw_salt, pw_hash, access_key, created_at, expires_at, last_seen_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-        .bind(id, address, candidate, domain, note, salt || null, hash || null, rkey, accessKey, now, now + ttl * 3600, now)
+        .bind(id, address, candidate, domain, note, salt || null, hash || null, accessKey, now, now + ttl * 3600, now)
         .run();
       await logEvent(env, 'mailbox.create', address, `ttl=${ttl}h`, opts.ip || '');
       const mb = await env.DB.prepare('SELECT * FROM mailboxes WHERE id = ?').bind(id).first();
@@ -200,24 +208,11 @@ export async function createMailbox(env, opts = {}) {
         local = '';
         continue;
       }
-      return { error: '创建失败：' + (e.message || e), status: 500 };
+      console.error('[mailbox] create', address, e && e.message);
+      return { error: '创建失败，请稍后重试', status: 500 };
     }
   }
   return { error: '生成地址失败，请重试', status: 500 };
-}
-
-/**
- * 找回密码要求全局唯一：一个密码只能对应一个邮箱，
- * 避免「撞密码」后一次找回把别人的邮箱也列出来。
- */
-export async function passwordTaken(env, password, exceptId = '') {
-  const rkey = await recoveryKey(env, password);
-  const row = await env.DB.prepare(
-    'SELECT id FROM mailboxes WHERE recovery_key = ? AND id != ? LIMIT 1',
-  )
-    .bind(rkey, exceptId)
-    .first();
-  return !!row;
 }
 
 export async function requireMailbox(env, id) {

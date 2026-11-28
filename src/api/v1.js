@@ -5,7 +5,7 @@
  */
 import { add } from './router.js';
 import { allowedDomains, createMailbox, pubMailbox } from './common.js';
-import { json, fail, clamp, nowSec, rateLimit, sha256Hex } from '../lib.js';
+import { json, fail, clamp, nowSec, rateLimit, sha256Hex, clientIp } from '../lib.js';
 
 async function requireApiKey(request, env) {
   const auth = request.headers.get('authorization') || '';
@@ -25,6 +25,9 @@ async function requireApiKey(request, env) {
 }
 
 async function apiKeyGuard(request, env, handler) {
+  // 无效 Key 也会查 D1：先按 IP 限流，避免被当成免费数据库查询入口
+  const ipLimit = await rateLimit(env, `v1ip:${clientIp(request)}`, 300, 60);
+  if (!ipLimit.allowed) return fail('请求过于频繁，请稍后再试', 429);
   const key = await requireApiKey(request, env);
   if (!key) return fail('无效的 API Key，请携带 Authorization: Bearer <key>', 401, { 'www-authenticate': 'Bearer' });
   const rl = await rateLimit(env, `v1:${key.id}`, 600, 3600);
@@ -58,16 +61,13 @@ add('DELETE', '/api/v1/mailboxes/:address', async ({ request, env, params }) =>
       .bind(params.address.toLowerCase())
       .first();
     if (!mb) return fail('邮箱不存在', 404);
-    const msgs = await env.DB.prepare('SELECT id FROM messages WHERE mailbox_id = ?').bind(mb.id).all();
-    const ids = msgs.results.map((r) => r.id);
-    const stmts = [];
-    if (ids.length) {
-      const p = ids.map(() => '?').join(',');
-      stmts.push(env.DB.prepare(`DELETE FROM attachments WHERE message_id IN (${p})`).bind(...ids));
-      stmts.push(env.DB.prepare(`DELETE FROM messages WHERE id IN (${p})`).bind(...ids));
-    }
-    stmts.push(env.DB.prepare('DELETE FROM mailboxes WHERE id = ?').bind(mb.id));
-    await env.DB.batch(stmts);
+    await env.DB.batch([
+      env.DB.prepare(
+        'DELETE FROM attachments WHERE message_id IN (SELECT id FROM messages WHERE mailbox_id = ?)',
+      ).bind(mb.id),
+      env.DB.prepare('DELETE FROM messages WHERE mailbox_id = ?').bind(mb.id),
+      env.DB.prepare('DELETE FROM mailboxes WHERE id = ?').bind(mb.id),
+    ]);
     return json({ ok: true });
   }));
 

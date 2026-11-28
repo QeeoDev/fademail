@@ -83,6 +83,36 @@ export function randomId(len = 18) {
     .toLowerCase();
 }
 
+/** 真正的十六进制随机串：用于 PBKDF2 盐，不能再用 randomId（非 hex） */
+export function randomHex(byteLen = 16) {
+  const bytes = crypto.getRandomValues(new Uint8Array(byteLen));
+  return bytesToHex(bytes);
+}
+
+/** 按 UTF-8 字节截断，用于 LIKE 模式（D1 限制 50 字节）和展示字段 */
+export function truncateBytes(value, maxBytes) {
+  const text = String(value == null ? '' : value);
+  const enc = new TextEncoder();
+  if (enc.encode(text).length <= maxBytes) return text;
+  let out = '';
+  let used = 0;
+  for (const ch of text) {
+    const n = enc.encode(ch).length;
+    if (used + n > maxBytes) break;
+    out += ch;
+    used += n;
+  }
+  return out;
+}
+
+/** 按固定大小切分数组，避免 D1 单条查询超过 100 个绑定参数 */
+export function chunkList(list, size = 90) {
+  const out = [];
+  const src = Array.isArray(list) ? list : [];
+  for (let i = 0; i < src.length; i += size) out.push(src.slice(i, i + size));
+  return out;
+}
+
 export const bytesToHex = (buf) =>
   [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
 
@@ -128,34 +158,6 @@ export function safeEqual(a = '', b = '') {
   return diff === 0;
 }
 
-/**
- * 找回密码索引的 HMAC 密钥。优先用环境变量；两者都没配时，
- * 首次使用会生成一个随机密钥写进 settings，不再使用任何硬编码默认值。
- */
-async function recoverySecret(env) {
-  try {
-    const row = await env.DB.prepare("SELECT v FROM settings WHERE k = 'recovery_secret'").first();
-    if (row?.v) return row.v;
-    const fresh = randomId(40);
-    await env.DB.prepare(
-      "INSERT OR IGNORE INTO settings (k, v, updated_at) VALUES ('recovery_secret', ?, ?)",
-    )
-      .bind(fresh, nowSec())
-      .run();
-    const again = await env.DB.prepare("SELECT v FROM settings WHERE k = 'recovery_secret'").first();
-    return again?.v || fresh;
-  } catch {
-    // 极端兜底：至少做到「每次部署/实例不同」，绝不用固定常量
-    return `ephemeral-${nowSec()}`;
-  }
-}
-
-/** 密码找回索引：HMAC(secret, 规范化密码)，相同密码可跨设备找回 */
-export async function recoveryKey(env, password) {
-  const secret = env.RECOVERY_SECRET || env.ADMIN_TOKEN || (await recoverySecret(env));
-  return hmacHex(secret, 'recover:' + password.trim().toLowerCase());
-}
-
 /* --------------------------------- 限流 --------------------------------- */
 
 export function clientIp(request) {
@@ -183,7 +185,8 @@ export async function rateLimit(env, key, limit, windowSec) {
     const count = row?.count ?? 1;
     return { allowed: count <= limit, remaining: Math.max(0, limit - count), resetAt: bucket + windowSec };
   } catch {
-    return { allowed: true, remaining: limit, resetAt: now };
+    // 限流存储异常时 fail closed：宁可短暂拒绝，也不把爆破/刷接口的闸门打开
+    return { allowed: false, remaining: 0, resetAt: now + 60 };
   }
 }
 
@@ -195,34 +198,48 @@ export async function purgeExpired(env) {
     .bind(now)
     .all();
   const ids = expired.results.map((r) => r.id);
-  if (!ids.length) return { purged: 0 };
-
-  const placeholders = ids.map(() => '?').join(',');
-  const msgRows = await env.DB.prepare(
-    `SELECT id FROM messages WHERE mailbox_id IN (${placeholders})`,
-  )
-    .bind(...ids)
-    .all();
-  const msgIds = msgRows.results.map((r) => r.id);
-
-  const stmts = [];
-  if (msgIds.length) {
-    const mp = msgIds.map(() => '?').join(',');
-    stmts.push(env.DB.prepare(`DELETE FROM attachments WHERE message_id IN (${mp})`).bind(...msgIds));
-    stmts.push(env.DB.prepare(`DELETE FROM messages WHERE id IN (${mp})`).bind(...msgIds));
+  if (!ids.length) {
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM rate_limits WHERE window_start < ?').bind(now - 86400),
+      env.DB.prepare(
+        'DELETE FROM attachments WHERE message_id NOT IN (SELECT id FROM messages)',
+      ),
+      env.DB.prepare('DELETE FROM events WHERE created_at < ?').bind(now - 90 * 86400),
+    ]);
+    return { purged: 0, messages: 0 };
   }
-  stmts.push(env.DB.prepare(`DELETE FROM mailboxes WHERE id IN (${placeholders})`).bind(...ids));
-  await env.DB.batch(stmts);
 
-  // 顺带清理过期的限流记录与孤儿附件
+  let messages = 0;
+  // D1 单条查询最多 100 个绑定参数：每批 90 个邮箱，逐批统计并删除
+  for (const part of chunkList(ids, 90)) {
+    const placeholders = part.map(() => '?').join(',');
+    const stat = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM messages WHERE mailbox_id IN (${placeholders})`,
+    )
+      .bind(...part)
+      .first();
+    messages += stat?.n || 0;
+    await env.DB.batch([
+      env.DB.prepare(
+        `DELETE FROM attachments WHERE message_id IN (
+           SELECT id FROM messages WHERE mailbox_id IN (${placeholders})
+         )`,
+      ).bind(...part),
+      env.DB.prepare(`DELETE FROM messages WHERE mailbox_id IN (${placeholders})`).bind(...part),
+      env.DB.prepare(`DELETE FROM mailboxes WHERE id IN (${placeholders})`).bind(...part),
+    ]);
+  }
+
+  // 顺带清理过期的限流记录、孤儿附件与过旧事件
   await env.DB.batch([
     env.DB.prepare('DELETE FROM rate_limits WHERE window_start < ?').bind(now - 86400),
     env.DB.prepare(
       'DELETE FROM attachments WHERE message_id NOT IN (SELECT id FROM messages)',
     ),
+    env.DB.prepare('DELETE FROM events WHERE created_at < ?').bind(now - 90 * 86400),
   ]);
 
-  return { purged: ids.length, messages: msgIds.length };
+  return { purged: ids.length, messages };
 }
 
 /* ------------------------------- 输入校验 -------------------------------- */
@@ -249,23 +266,43 @@ const ADMIN_TTL = 12 * 3600;
 
 /**
  * 无状态会话：payload 里放过期时间，签名防篡改。
- * secret 由调用方（api.js）从 settings 表读取，首次自动生成并持久化。
+ * factor 传入当前账号的 pw_hash：改密/重置后旧会话自动全部失效。
  */
-export async function signAdminSession(secret, ttlSec = ADMIN_TTL) {
+export async function signAdminSession(secret, factor, ttlSec = ADMIN_TTL) {
   if (!secret) throw new Error('missing admin session secret');
   const exp = nowSec() + ttlSec;
   const payload = `${exp}`;
-  const sig = await hmacHex(secret, `admin:${payload}`);
+  const sig = await hmacHex(secret, `admin:${payload}:${String(factor || '')}`);
   return `${payload}.${sig.slice(0, 32)}`;
 }
 
-export async function verifyAdminSession(secret, token) {
+export async function verifyAdminSession(secret, token, factor) {
   if (!token || !secret) return false;
   const [payload, sig] = String(token).split('.');
   if (!payload || !sig) return false;
   const exp = parseInt(payload, 10);
   if (!Number.isFinite(exp) || exp <= nowSec()) return false;
-  const want = (await hmacHex(secret, `admin:${payload}`)).slice(0, 32);
+  const want = (await hmacHex(secret, `admin:${payload}:${String(factor || '')}`)).slice(0, 32);
+  return safeEqual(sig, want);
+}
+
+/**
+ * 邮箱访问短令牌：用于 iframe / 附件下载，避免把长期 accessKey 放进 URL。
+ * token = <exp>.<HMAC(accessKey, scope:exp) 前 32 位>
+ */
+export async function signMailboxToken(accessKey, scope, ttlSec = 3600) {
+  if (!accessKey) return '';
+  const exp = nowSec() + ttlSec;
+  const sig = await hmacHex(accessKey, `mb:${scope}:${exp}`);
+  return `${exp}.${sig.slice(0, 32)}`;
+}
+
+export async function verifyMailboxToken(accessKey, scope, token) {
+  if (!accessKey || !token) return false;
+  const [expRaw, sig] = String(token).split('.');
+  const exp = parseInt(expRaw, 10);
+  if (!Number.isFinite(exp) || exp <= nowSec() || !sig) return false;
+  const want = (await hmacHex(accessKey, `mb:${scope}:${exp}`)).slice(0, 32);
   return safeEqual(sig, want);
 }
 
@@ -285,7 +322,7 @@ export async function logEvent(env, kind, ref = '', detail = '', ip = '') {
 const DANGEROUS_TAGS = [
   'script', 'iframe', 'frame', 'frameset', 'object', 'embed', 'applet', 'form', 'input',
   'button', 'select', 'option', 'textarea', 'base', 'link', 'meta', 'svg', 'math',
-  'template', 'noscript', 'portal',
+  'template', 'noscript', 'portal', 'style',
 ];
 
 /**
@@ -304,9 +341,9 @@ export function sanitizeEmailHtml(input) {
   html = html.replace(new RegExp(`<\\/?(${DANGEROUS_TAGS.join('|')})\\b[^>]*>`, 'gi'), ' ');
   // 3. 注释里常藏条件注释脚本
   html = html.replace(/<!--[\s\S]*?-->/g, ' ');
-  // 4. 事件属性与可注入属性
-  html = html.replace(/\s+on[a-z]{3,}\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
-  html = html.replace(/\s+(srcdoc|formaction|xlink:href|dynsrc|lowsrc)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+  // 4. 事件属性与可注入属性（HTML 允许 / 作为属性分隔符，不能只匹配空白）
+  html = html.replace(/[\s/]+on[a-z]{3,}\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+  html = html.replace(/[\s/]+(srcdoc|formaction|xlink:href|dynsrc|lowsrc)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
   // 5. javascript: / vbscript: / data:text/html 伪协议
   html = html.replace(
     /((?:href|src|action|poster)\s*=\s*)(["']?)\s*(?:javascript|vbscript|livescript)\s*:[^"'\s>]*\2/gi,

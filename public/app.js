@@ -424,11 +424,10 @@ async function refreshSummary() {
     let dirty = false;
     for (const item of data.items || []) {
       map[item.id] = item;
-      // 用服务端数据校准本地缓存（到期时间 / 备注可能在其他设备改过）
+      // 用服务端数据校准本地缓存的到期时间（备注由本机保存，不在摘要里回传）
       const local = list.find((m) => m.id === item.id);
-      if (local && (local.expiresAt !== item.expiresAt || local.note !== item.note)) {
+      if (local && local.expiresAt !== item.expiresAt) {
         local.expiresAt = item.expiresAt;
-        local.note = item.note;
         dirty = true;
       }
     }
@@ -505,7 +504,7 @@ function createFormHTML() {
       </div>
       <div class="field" style="grid-column:1/-1">
         <label class="field-label">找回密码 <em>可选</em></label>
-        ${pwInput({ name: 'password', placeholder: '至少 6 位，且不能与其他邮箱重复' })}
+        ${pwInput({ name: 'password', placeholder: '至少 8 位，建议使用强密码' })}
       </div>
     </div>
     <div class="create-foot">
@@ -971,9 +970,9 @@ async function poll(force = false) {
 
 function frameSrc(msg) {
   const theme = document.documentElement.dataset.theme;
-  const key = (state.mailbox && state.mailbox.accessKey) || '';
+  const token = (msg && msg.htmlToken) || '';
   const q = `theme=${theme}&img=${state.showImages ? 1 : 0}`;
-  return `/api/messages/${encodeURIComponent(msg.id)}/html?${q}${key ? `&k=${encodeURIComponent(key)}` : ''}`;
+  return `/api/messages/${encodeURIComponent(msg.id)}/html?${q}${token ? `&t=${encodeURIComponent(token)}` : ''}`;
 }
 
 /** 没有访问密钥时的引导：找回密码 or 重新创建 */
@@ -983,7 +982,7 @@ async function promptAccessKey() {
     message: '当前浏览器没有它的访问密钥，无法读取邮件。可用创建时设置的「找回密码」恢复访问，或重新生成一个临时邮箱。',
     confirmText: '密码找回',
   });
-  if (go) openRecover();
+  if (go) openRecover(state.mailbox && state.mailbox.address);
 }
 
 function textDoc(msg) {
@@ -1105,7 +1104,7 @@ function renderReader() {
     </p>
 
     ${atts.length ? `<div class="attachments">${atts.map((a) => `
-      <a class="att" href="/api/attachments/${esc(a.id)}${state.mailbox && state.mailbox.accessKey ? `?k=${encodeURIComponent(state.mailbox.accessKey)}` : ''}" download="${esc(a.filename)}">
+      <a class="att" href="/api/attachments/${encodeURIComponent(a.id)}${a.token ? `?t=${encodeURIComponent(a.token)}` : ''}" download="${esc(a.filename)}">
         <svg><use href="#i-download"/></svg>
         <span>${esc(a.filename)}</span>
         <small>${a.truncated ? '未保存' : fmtSize(a.size)}</small>
@@ -1342,8 +1341,7 @@ function openPassword() {
   const has = !!state.mailbox.hasPassword;
   openModal(has ? '修改找回密码' : '设置找回密码', `
     <p class="form-note">
-      设置后可凭此密码在任意设备找回该邮箱；密码只保存不可逆指纹。
-      每个邮箱的找回密码必须唯一，不能与其他邮箱重复。
+      设置后可凭「邮箱地址 + 此密码」在任意设备找回该邮箱；密码只保存不可逆指纹。
     </p>
     ${has ? `<div class="field">
       <label class="field-label" for="pw-current">当前密码</label>
@@ -1351,7 +1349,7 @@ function openPassword() {
     </div>` : ''}
     <div class="field">
       <label class="field-label" for="pw-new">${has ? '新密码' : '密码'}</label>
-      ${pwInput({ id: 'pw-new', placeholder: '6-64 位，不得与其他邮箱重复', autocomplete: 'new-password' })}
+      ${pwInput({ id: 'pw-new', placeholder: '8-64 位，建议使用强密码', autocomplete: 'new-password' })}
     </div>
     <p class="form-error" id="pw-err" hidden></p>
     <button class="btn primary block" id="pw-ok">${has ? '更新密码' : '设置密码'}</button>
@@ -1379,7 +1377,7 @@ function openPassword() {
 
   $('#pw-ok').addEventListener('click', () => {
     const pw = $('#pw-new').value;
-    if (pw.length < 6) return toast('找回密码至少 6 位', 'err');
+    if (pw.length < 8) return toast('找回密码至少 8 位', 'err');
     submit(pw);
   });
   const pwClearBtn = $('#pw-clear');
@@ -1464,45 +1462,40 @@ function toggleMenu() {
 
 /* ------------------------------- 找回 / 设置 ------------------------------ */
 
-function openRecover() {
-  openModal('用密码找回邮箱', `
-    <p class="form-note">输入创建邮箱时设置的找回密码。服务端只保存不可逆指纹，不存储明文。</p>
+function openRecover(prefillAddress) {
+  openModal('用地址和密码找回邮箱', `
+    <p class="form-note">输入完整邮箱地址和创建时设置的密码。服务端只保存不可逆指纹，不存储明文。</p>
     <div class="field">
-      <label class="field-label" for="r-pw">找回密码</label>
-      ${pwInput({ id: 'r-pw', placeholder: '请输入创建时设置的找回密码', autocomplete: 'current-password' })}
+      <label class="field-label" for="r-addr">邮箱地址</label>
+      <input id="r-addr" type="email" placeholder="name@example.com" autocomplete="username" spellcheck="false">
     </div>
-    <button class="btn primary block" id="r-ok">查找邮箱</button>
+    <div class="field">
+      <label class="field-label" for="r-pw">密码</label>
+      ${pwInput({ id: 'r-pw', placeholder: '请输入创建时设置的密码', autocomplete: 'current-password' })}
+    </div>
+    <button class="btn primary block" id="r-ok">找回邮箱</button>
     <div id="r-result"></div>`);
 
   const run = async () => {
+    const address = $('#r-addr').value.trim().toLowerCase();
     const pw = $('#r-pw').value;
-    if (pw.length < 6) return toast('找回密码至少 6 位', 'err');
+    if (!address) return toast('请输入邮箱地址', 'err');
+    if (!pw) return toast('请输入密码', 'err');
     const box = $('#r-result');
     const btn = $('#r-ok');
-    box.innerHTML = '<p class="form-note">查找中…</p>';
+    box.innerHTML = '<p class="form-note">验证中…</p>';
     btn.disabled = true;
     try {
-      const { mailboxes } = await api('/api/auth/recover', { method: 'POST', body: { password: pw } });
-      if (!mailboxes.length) {
-        box.innerHTML = '<p class="form-note">没有找到使用该密码的邮箱，或已全部过期。</p>';
-        return;
-      }
-      box.innerHTML = `<p class="form-note">找到 ${mailboxes.length} 个邮箱：</p>
-        <div class="pick-list">${mailboxes.map((m) => `
-          <div class="pick-item" data-open="${esc(m.id)}" data-addr="${esc(m.address)}">
-            <svg style="width:15px;height:15px;color:var(--muted)"><use href="#i-mail"/></svg>
-            <span class="pi-addr">${esc(m.address)}</span>
-            <span class="pi-left">${m.expiresAt * 1000 > Date.now() ? `剩余 ${fmtLeft(m.expiresAt * 1000 - Date.now())}` : '已过期'}</span>
-          </div>`).join('')}</div>`;
-      $$('[data-open]', box).forEach((el) => {
-        el.addEventListener('click', () => {
-          const mb = mailboxes.find((m) => m.id === el.dataset.open);
-          closeModal();
-          if (!mb) return;
-          adoptMailbox(mb);
-          toast('已切换到该邮箱', 'ok');
-        });
+      const { mailbox } = await api('/api/auth/recover', {
+        method: 'POST',
+        body: { address, password: pw },
       });
+      box.innerHTML = '';
+      closeModal();
+      if (mailbox) {
+        adoptMailbox(mailbox);
+        toast('已找回邮箱', 'ok');
+      }
     } catch (err) {
       box.innerHTML = `<p class="form-error">${esc(err.message)}</p>`;
     } finally {
@@ -1510,8 +1503,10 @@ function openRecover() {
     }
   };
   $('#r-ok').addEventListener('click', run);
+  $('#r-addr').addEventListener('keydown', (e) => { if (e.key === 'Enter') run(); });
   $('#r-pw').addEventListener('keydown', (e) => { if (e.key === 'Enter') run(); });
-  $('#r-pw').focus();
+  if (prefillAddress) $('#r-addr').value = prefillAddress;
+  ($('#r-addr').value ? $('#r-pw') : $('#r-addr')).focus();
 }
 
 function openSettings() {

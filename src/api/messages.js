@@ -7,6 +7,7 @@ import { add } from './router.js';
 import { readAccessKey, checkMailboxAccess } from './common.js';
 import {
   json, fail, nowSec, rateLimit, clientIp, safeEqual, sanitizeEmailHtml, isInlineSafeImage,
+  signMailboxToken, verifyMailboxToken,
 } from '../lib.js';
 
 /** 邮件 + 所属邮箱的访问信息（一次 JOIN，避免多跑一次查询） */
@@ -34,6 +35,17 @@ add('GET', '/api/messages/:id', async ({ request, env, params, url }) => {
   )
     .bind(m.id)
     .all();
+  let headers = [];
+  try { headers = JSON.parse(m.headers || '[]'); } catch { headers = []; }
+  const htmlToken = m.mb_key ? await signMailboxToken(m.mb_key, `msg:${m.id}`) : '';
+  const attachments = await Promise.all(atts.results.map(async (a) => ({
+    id: a.id,
+    filename: a.filename,
+    mime: a.mime,
+    size: a.size,
+    truncated: !!a.truncated,
+    token: m.mb_key ? await signMailboxToken(m.mb_key, `att:${a.id}`) : '',
+  })));
   return json({
     ok: true,
     message: {
@@ -46,13 +58,12 @@ add('GET', '/api/messages/:id', async ({ request, env, params, url }) => {
       subject: m.subject,
       text: m.body_text,
       hasHtml: !!m.body_html,
-      headers: JSON.parse(m.headers || '[]'),
+      headers,
       code: m.code,
       size: m.raw_size,
       receivedAt: m.received_at,
-      attachments: atts.results.map((a) => ({
-        id: a.id, filename: a.filename, mime: a.mime, size: a.size, truncated: !!a.truncated,
-      })),
+      htmlToken,
+      attachments,
     },
   });
 });
@@ -60,6 +71,7 @@ add('GET', '/api/messages/:id', async ({ request, env, params, url }) => {
 add('PATCH', '/api/messages/:id', async ({ request, env, params, url }) => {
   const m = await loadMessage(env, params.id);
   if (!m) return fail('邮件不存在', 404);
+  if (m.mb_expires <= nowSec()) return fail('邮件已随邮箱销毁', 410);
   const denied = checkMailboxAccess(request, url, { access_key: m.mb_key });
   if (denied) return denied;
   const body = await request.json().catch(() => ({}));
@@ -74,11 +86,14 @@ add('PATCH', '/api/messages/:id', async ({ request, env, params, url }) => {
 add('DELETE', '/api/messages/:id', async ({ request, env, params, url }) => {
   const m = await loadMessage(env, params.id);
   if (!m) return fail('邮件不存在', 404);
+  if (m.mb_expires <= nowSec()) return fail('邮件已随邮箱销毁', 410);
   const denied = checkMailboxAccess(request, url, { access_key: m.mb_key });
   if (denied) return denied;
   await env.DB.batch([
     env.DB.prepare('DELETE FROM attachments WHERE message_id = ?').bind(params.id),
     env.DB.prepare('DELETE FROM messages WHERE id = ?').bind(params.id),
+    env.DB.prepare('UPDATE mailboxes SET msg_count = MAX(0, msg_count - 1) WHERE id = ?')
+      .bind(m.mailbox_id),
   ]);
   return json({ ok: true });
 });
@@ -94,9 +109,15 @@ add('GET', '/api/messages/:id/html', async ({ request, env, params, url }) => {
   if (!m) return new Response('Not found', { status: 404 });
   if (m.mb_expires <= nowSec()) return new Response('邮件已随邮箱销毁', { status: 410 });
 
-  const key = readAccessKey(request, url);
-  if (m.mb_key && !safeEqual(key, m.mb_key)) {
-    return new Response('访问密钥无效', { status: 403, headers: { 'content-type': 'text/plain; charset=utf-8' } });
+  const key = readAccessKey(request);
+  if (m.mb_key) {
+    let allowed = key ? safeEqual(key, m.mb_key) : false;
+    if (!allowed) {
+      allowed = await verifyMailboxToken(m.mb_key, `msg:${m.id}`, url.searchParams.get('t'));
+    }
+    if (!allowed) {
+      return new Response('访问密钥无效', { status: 403, headers: { 'content-type': 'text/plain; charset=utf-8' } });
+    }
   }
   const rl = await rateLimit(env, `html:${clientIp(request)}`, 300, 60);
   if (!rl.allowed) return new Response('读取过于频繁', { status: 429 });
@@ -135,7 +156,10 @@ add('GET', '/api/messages/:id/html', async ({ request, env, params, url }) => {
     if (inline.results.length) {
       // 用请求本身的 origin，保证在 workers.dev / 任意自定义域名下都能取到内嵌图
       const origin = url.origin;
-      const q = m.mb_key ? `&k=${encodeURIComponent(key)}` : '';
+      const tokenMap = new Map();
+      for (const a of inline.results) {
+        tokenMap.set(a.id, m.mb_key ? await signMailboxToken(m.mb_key, `att:${a.id}`) : '');
+      }
       const map = new Map(
         inline.results.map((a) => [String(a.content_id).replace(/^<|>$/g, '').toLowerCase(), a.id]),
       );
@@ -144,7 +168,9 @@ add('GET', '/api/messages/:id/html', async ({ request, env, params, url }) => {
         try { cidKey = decodeURIComponent(cid); } catch { /* keep raw */ }
         cidKey = cidKey.replace(/^<|>$/g, '').toLowerCase();
         const id = map.get(cidKey);
-        return id ? `${origin}/api/attachments/${id}?inline=1${q}` : full;
+        if (!id) return full;
+        const token = tokenMap.get(id);
+        return `${origin}/api/attachments/${id}?inline=1${token ? `&t=${encodeURIComponent(token)}` : ''}`;
       });
     }
   }
@@ -184,8 +210,14 @@ add('GET', '/api/attachments/:id', async ({ request, env, params, url }) => {
     .first();
   if (!a) return new Response('Not found', { status: 404 });
   if (a.mb_expires <= nowSec()) return new Response('附件已随邮箱销毁', { status: 410 });
-  const key = readAccessKey(request, url);
-  if (a.mb_key && !safeEqual(key, a.mb_key)) return new Response('访问密钥无效', { status: 403 });
+  const key = readAccessKey(request);
+  if (a.mb_key) {
+    let allowed = key ? safeEqual(key, a.mb_key) : false;
+    if (!allowed) {
+      allowed = await verifyMailboxToken(a.mb_key, `att:${a.id}`, url.searchParams.get('t'));
+    }
+    if (!allowed) return new Response('访问密钥无效', { status: 403 });
+  }
 
   const rl = await rateLimit(env, `att:${clientIp(request)}`, 300, 60);
   if (!rl.allowed) return new Response('下载过于频繁', { status: 429 });

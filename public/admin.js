@@ -1047,7 +1047,7 @@ async function boot() {
     const me = await api('/api/admin/me');
     state.account = { username: me.username, mustChange: !!me.mustChange };
     showDash();
-    await switchTab('overview');
+    await switchTab(me.mustChange ? 'settings' : 'overview');
     renderBanner();
   } catch (e) {
     // 未登录 / 会话过期：api() 内部已切到登录页

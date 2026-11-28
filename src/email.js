@@ -92,21 +92,13 @@ export async function handleEmail(message, env) {
   const to = (message.to || '').toLowerCase().trim();
   const now = nowSec();
 
-  if (!to) {
-    message.setReject('缺少收件人');
-    return;
-  }
+  if (!to) return;
 
   const mailbox = await findMailbox(env, to);
 
-  if (!mailbox) {
-    message.setReject('收件地址不存在，请先在该服务创建临时邮箱');
-    return;
-  }
-  if (mailbox.expires_at <= now) {
-    message.setReject('该临时邮箱已过期');
-    return;
-  }
+  // 不存在的地址/已过期地址静默丢弃，避免退信被用来枚举邮箱是否存在
+  if (!mailbox) return;
+  if (mailbox.expires_at <= now) return;
   if ((message.rawSize || 0) > MAX_RAW) {
     message.setReject('邮件体积超出限制（12MB）');
     return;

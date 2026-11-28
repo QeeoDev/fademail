@@ -6,11 +6,11 @@
 import { add } from './router.js';
 import {
   TTL_PRESETS, readSettings, allowedDomains, createMailbox, requireMailbox,
-  checkMailboxAccess, pubMailbox, bumpSeen, passwordTaken,
+  checkMailboxAccess, pubMailbox, bumpSeen,
 } from './common.js';
 import {
   json, fail, clamp, nowSec, clientIp, rateLimit, hashPassword, safeEqual,
-  randomId, recoveryKey, siteUrl, cleanText, logEvent,
+  randomHex, siteUrl, cleanText, logEvent,
 } from '../lib.js';
 
 /* ------------------------------- 站点配置 -------------------------------- */
@@ -89,7 +89,8 @@ add('PATCH', '/api/mailboxes/:id', async ({ request, env, params, url }) => {
     args.push(cleanText(body.note, 80));
   }
   if (body.ttlHours) {
-    const maxTtl = clamp(parseInt(env.MAX_TTL_HOURS || '720', 10), 1, 8760);
+    const conf = await readSettings(env);
+    const maxTtl = clamp(parseInt(conf.maxTtl ?? env.MAX_TTL_HOURS ?? '720', 10), 1, 8760);
     const addHours = clamp(parseInt(body.ttlHours, 10) || 0, 1, maxTtl);
     const base = Math.max(nowSec(), mailbox.expires_at);
     const cap = nowSec() + maxTtl * 3600;
@@ -108,17 +109,18 @@ add('DELETE', '/api/mailboxes/:id', async ({ request, env, params, url }) => {
   if (!mb) return fail('邮箱不存在', 404);
   const denied = checkMailboxAccess(request, url, mb);
   if (denied) return denied;
-  const msgs = await env.DB.prepare('SELECT id FROM messages WHERE mailbox_id = ?').bind(mb.id).all();
-  const ids = msgs.results.map((r) => r.id);
-  const stmts = [];
-  if (ids.length) {
-    const p = ids.map(() => '?').join(',');
-    stmts.push(env.DB.prepare(`DELETE FROM attachments WHERE message_id IN (${p})`).bind(...ids));
-    stmts.push(env.DB.prepare(`DELETE FROM messages WHERE id IN (${p})`).bind(...ids));
-  }
-  stmts.push(env.DB.prepare('DELETE FROM mailboxes WHERE id = ?').bind(mb.id));
-  await env.DB.batch(stmts);
-  await logEvent(env, 'mailbox.burn', mb.address, `messages=${ids.length}`, clientIp(request));
+  const stat = await env.DB.prepare('SELECT COUNT(*) AS n FROM messages WHERE mailbox_id = ?')
+    .bind(mb.id).first();
+  const count = stat?.n || 0;
+  // 用子查询避免把消息 id 拼进 SQL（D1 单查询最多 100 个绑定参数）
+  await env.DB.batch([
+    env.DB.prepare(
+      'DELETE FROM attachments WHERE message_id IN (SELECT id FROM messages WHERE mailbox_id = ?)',
+    ).bind(mb.id),
+    env.DB.prepare('DELETE FROM messages WHERE mailbox_id = ?').bind(mb.id),
+    env.DB.prepare('DELETE FROM mailboxes WHERE id = ?').bind(mb.id),
+  ]);
+  await logEvent(env, 'mailbox.burn', mb.address, `messages=${count}`, clientIp(request));
   return json({ ok: true });
 });
 
@@ -189,17 +191,17 @@ add('DELETE', '/api/mailboxes/:id/messages', async ({ request, env, params, url 
   if (error) return error;
   const denied = checkMailboxAccess(request, url, mailbox);
   if (denied) return denied;
-  const ids = await env.DB.prepare('SELECT id FROM messages WHERE mailbox_id = ?').bind(mailbox.id).all();
-  const list = ids.results.map((r) => r.id);
-  const stmts = [];
-  if (list.length) {
-    const p = list.map(() => '?').join(',');
-    stmts.push(env.DB.prepare(`DELETE FROM attachments WHERE message_id IN (${p})`).bind(...list));
-    stmts.push(env.DB.prepare(`DELETE FROM messages WHERE id IN (${p})`).bind(...list));
-  }
-  stmts.push(env.DB.prepare('UPDATE mailboxes SET msg_count = 0 WHERE id = ?').bind(mailbox.id));
-  await env.DB.batch(stmts);
-  return json({ ok: true, removed: list.length });
+  const stat = await env.DB.prepare('SELECT COUNT(*) AS n FROM messages WHERE mailbox_id = ?')
+    .bind(mailbox.id).first();
+  const count = stat?.n || 0;
+  await env.DB.batch([
+    env.DB.prepare(
+      'DELETE FROM attachments WHERE message_id IN (SELECT id FROM messages WHERE mailbox_id = ?)',
+    ).bind(mailbox.id),
+    env.DB.prepare('DELETE FROM messages WHERE mailbox_id = ?').bind(mailbox.id),
+    env.DB.prepare('UPDATE mailboxes SET msg_count = 0 WHERE id = ?').bind(mailbox.id),
+  ]);
+  return json({ ok: true, removed: count });
 });
 
 add('POST', '/api/mailboxes/:id/password', async ({ request, env, params, url }) => {
@@ -226,18 +228,14 @@ add('POST', '/api/mailboxes/:id/password', async ({ request, env, params, url })
       .run();
     return json({ ok: true, cleared: true });
   }
-  if (password.length < 6 || password.length > 64) return fail('密码长度需为 6-64 位', 400);
-  if (await passwordTaken(env, password, mailbox.id)) {
-    return fail('该密码已被其他邮箱使用，请更换一个', 409);
-  }
+  if (password.length < 8 || password.length > 64) return fail('密码长度需为 8-64 位', 400);
 
-  const salt = randomId(16);
+  const salt = randomHex(16);
   const hash = await hashPassword(password, salt);
-  const rkey = await recoveryKey(env, password);
   await env.DB.prepare(
-    'UPDATE mailboxes SET pw_salt = ?, pw_hash = ?, recovery_key = ? WHERE id = ?',
+    'UPDATE mailboxes SET pw_salt = ?, pw_hash = ?, recovery_key = NULL WHERE id = ?',
   )
-    .bind(salt, hash, rkey, mailbox.id)
+    .bind(salt, hash, mailbox.id)
     .run();
   const fresh = await env.DB.prepare('SELECT * FROM mailboxes WHERE id = ?').bind(mailbox.id).first();
   return json({ ok: true, mailbox: pubMailbox(fresh) });
@@ -255,7 +253,7 @@ add('GET', '/api/summary', async ({ request, env, url }) => {
   if (!ids.length) return json({ ok: true, items: [] });
   const ph = ids.map(() => '?').join(',');
   const rows = await env.DB.prepare(
-    `SELECT mb.id, mb.address, mb.note, mb.expires_at,
+    `SELECT mb.id, mb.expires_at,
        (SELECT COUNT(*) FROM messages m WHERE m.mailbox_id = mb.id) AS total,
        (SELECT COUNT(*) FROM messages m WHERE m.mailbox_id = mb.id AND m.is_read = 0) AS unread
      FROM mailboxes mb WHERE mb.id IN (${ph})`,
@@ -266,8 +264,6 @@ add('GET', '/api/summary', async ({ request, env, url }) => {
     ok: true,
     items: rows.results.map((r) => ({
       id: r.id,
-      address: r.address,
-      note: r.note || '',
       expiresAt: r.expires_at,
       total: r.total || 0,
       unread: r.unread || 0,

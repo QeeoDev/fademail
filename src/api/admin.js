@@ -11,7 +11,7 @@ import {
 } from './common.js';
 import {
   json, fail, nowSec, clamp, cleanText, safeEqual, rateLimit, clientIp,
-  randomId, randomStr, sha256Hex, hashPassword, logEvent,
+  randomId, randomHex, randomStr, sha256Hex, hashPassword, logEvent, truncateBytes,
   signAdminSession, verifyAdminSession, ADMIN_COOKIE, siteUrl, purgeExpired,
 } from '../lib.js';
 
@@ -47,21 +47,40 @@ async function adminSessionSecret(env) {
  * 脚本 / 命令行可以直接带 x-admin-token。
  */
 async function adminGuard(request, env, handler, { mutating = false } = {}) {
+  const account = await ensureAdminAccount(env);
+  if (!account) return fail('管理账号未初始化', 500);
+
   const token = request.headers.get('x-admin-token') || '';
   let authed = false;
   let viaToken = false;
   if (token && env.ADMIN_TOKEN) {
-    authed = safeEqual(token, env.ADMIN_TOKEN);
+    const exp = parseInt(env.ADMIN_TOKEN_EXPIRES_AT || '0', 10);
+    const tokenAlive = !Number.isFinite(exp) || exp === 0 || exp > nowSec();
+    authed = tokenAlive && safeEqual(token, env.ADMIN_TOKEN);
     viaToken = authed;
   }
   if (!authed) {
     const secret = await adminSessionSecret(env);
-    authed = await verifyAdminSession(secret, readCookie(request, ADMIN_COOKIE));
+    authed = await verifyAdminSession(secret, readCookie(request, ADMIN_COOKIE), account.pw_hash);
   }
   if (!authed) return fail('管理员未登录或会话已过期', 401, { 'x-fm-code': 'admin-unauthorized' });
   if (mutating && !viaToken && request.headers.get('x-admin-csrf') !== '1') {
     return fail('缺少 CSRF 校验标记', 403);
   }
+
+  // 初始密码未改时，除“查看自己/改账号/退出”外一律拒绝，避免默认口令直接拿到完整后台。
+  // x-admin-token 是独立强凭据，脚本场景不强制改密。
+  if (account.must_change && !viaToken) {
+    const pathname = new URL(request.url).pathname;
+    const allowed = pathname === '/api/admin/me'
+      || pathname === '/api/admin/account'
+      || pathname === '/api/admin/logout'
+      || (request.method === 'GET' && pathname === '/api/admin/settings');
+    if (!allowed) {
+      return fail('请先修改初始管理员密码', 403, { 'x-fm-code': 'must-change' });
+    }
+  }
+
   const rl = await rateLimit(env, `admin:${clientIp(request)}`, 900, 60);
   if (!rl.allowed) return fail('操作过于频繁，请稍后再试', 429);
   return handler();
@@ -83,7 +102,11 @@ add('POST', '/api/admin/login', async ({ request, env, url }) => {
   const legacyToken = String(body.token || '').trim();
 
   let ok = false;
-  if (legacyToken && env.ADMIN_TOKEN) ok = safeEqual(legacyToken, env.ADMIN_TOKEN);
+  if (legacyToken && env.ADMIN_TOKEN) {
+    const exp = parseInt(env.ADMIN_TOKEN_EXPIRES_AT || '0', 10);
+    const tokenAlive = !Number.isFinite(exp) || exp === 0 || exp > nowSec();
+    ok = tokenAlive && safeEqual(legacyToken, env.ADMIN_TOKEN);
+  }
   if (!ok) {
     ok =
       !!username &&
@@ -96,7 +119,7 @@ add('POST', '/api/admin/login', async ({ request, env, url }) => {
   }
 
   const secret = await adminSessionSecret(env);
-  const session = await signAdminSession(secret);
+  const session = await signAdminSession(secret, account.pw_hash);
   await logEvent(env, 'admin.login', username || 'token', '', ip);
   return json(
     { ok: true, username: account.username, mustChange: !!account.must_change },
@@ -139,7 +162,7 @@ add('GET', '/api/admin/account', async ({ request, env }) =>
   }));
 
 /** 改账号 / 改密码：必须先验证当前密码 */
-add('PATCH', '/api/admin/account', async ({ request, env }) =>
+add('PATCH', '/api/admin/account', async ({ request, env, url }) =>
   adminGuard(
     request,
     env,
@@ -157,10 +180,10 @@ add('PATCH', '/api/admin/account', async ({ request, env }) =>
       }
 
       const newPassword = body.newPassword ? String(body.newPassword) : '';
-      if (newPassword && newPassword.length < 6) return fail('新密码至少 6 位', 400);
+      if (newPassword && newPassword.length < 8) return fail('新密码至少 8 位', 400);
       if (newPassword.length > 128) return fail('新密码过长', 400);
 
-      const salt = newPassword ? randomId(16) : account.pw_salt;
+      const salt = newPassword ? randomHex(16) : account.pw_salt;
       const hash = newPassword ? await hashPassword(newPassword, salt) : account.pw_hash;
       const mustChange = newPassword ? 0 : account.must_change;
 
@@ -170,7 +193,14 @@ add('PATCH', '/api/admin/account', async ({ request, env }) =>
         .bind(username, salt, hash, mustChange, nowSec())
         .run();
       await logEvent(env, 'admin.account.update', username, newPassword ? 'password=changed' : '', clientIp(request));
-      return json({ ok: true, username, mustChange: !!mustChange });
+
+      // pw_hash 变了：旧签名会话立即失效，给当前浏览器换发一枚新会话
+      const secret = await adminSessionSecret(env);
+      const session = await signAdminSession(secret, hash);
+      return json({ ok: true, username, mustChange: !!mustChange }, 200, {
+        'set-cookie': adminCookie(env, session, url),
+        'cache-control': 'no-store',
+      });
     },
     { mutating: true },
   ));
@@ -179,7 +209,7 @@ add('PATCH', '/api/admin/account', async ({ request, env }) =>
 
 /** 站点图标：data URI 图片 / 站内路径 / emoji 文字，三选一；返回 null 表示不合法 */
 const LOGO_DATA_RE = /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/;
-const LOGO_PATH_RE = /^\/[^\s"'<>]{1,200}$/;
+const LOGO_PATH_RE = /^\/(?!\/)[^\s"'<>]{1,200}$/;
 
 function cleanLogo(v) {
   const raw = String(v == null ? '' : v).trim();
@@ -326,7 +356,7 @@ add('GET', '/api/admin/overview', async ({ request, env }) =>
 
 add('GET', '/api/admin/mailboxes', async ({ request, env, url }) =>
   adminGuard(request, env, async () => {
-    const q = cleanText(url.searchParams.get('q') || '', 80).toLowerCase();
+    const q = truncateBytes(cleanText(url.searchParams.get('q') || '', 80), 40).toLowerCase();
     const page = clamp(parseInt(url.searchParams.get('page') || '1', 10), 1, 1000);
     const size = clamp(parseInt(url.searchParams.get('size') || '20', 10), 5, 100);
     const like = `%${q}%`;
@@ -424,18 +454,18 @@ add('DELETE', '/api/admin/mailboxes/:id', async ({ request, env, params }) =>
   adminGuard(request, env, async () => {
     const mb = await env.DB.prepare('SELECT id, address FROM mailboxes WHERE id = ?').bind(params.id).first();
     if (!mb) return fail('邮箱不存在', 404);
-    const ids = (await env.DB.prepare('SELECT id FROM messages WHERE mailbox_id = ?').bind(mb.id).all())
-      .results.map((r) => r.id);
-    const stmts = [];
-    if (ids.length) {
-      const p = ids.map(() => '?').join(',');
-      stmts.push(env.DB.prepare(`DELETE FROM attachments WHERE message_id IN (${p})`).bind(...ids));
-      stmts.push(env.DB.prepare(`DELETE FROM messages WHERE id IN (${p})`).bind(...ids));
-    }
-    stmts.push(env.DB.prepare('DELETE FROM mailboxes WHERE id = ?').bind(mb.id));
-    await env.DB.batch(stmts);
-    await logEvent(env, 'admin.mailbox.delete', mb.address, `messages=${ids.length}`, clientIp(request));
-    return json({ ok: true, removed: ids.length });
+    const stat = await env.DB.prepare('SELECT COUNT(*) AS n FROM messages WHERE mailbox_id = ?')
+      .bind(mb.id).first();
+    const count = stat?.n || 0;
+    await env.DB.batch([
+      env.DB.prepare(
+        'DELETE FROM attachments WHERE message_id IN (SELECT id FROM messages WHERE mailbox_id = ?)',
+      ).bind(mb.id),
+      env.DB.prepare('DELETE FROM messages WHERE mailbox_id = ?').bind(mb.id),
+      env.DB.prepare('DELETE FROM mailboxes WHERE id = ?').bind(mb.id),
+    ]);
+    await logEvent(env, 'admin.mailbox.delete', mb.address, `messages=${count}`, clientIp(request));
+    return json({ ok: true, removed: count });
   }, { mutating: true }));
 
 add('GET', '/api/admin/messages/:id', async ({ request, env, params }) =>
@@ -565,7 +595,7 @@ add('PATCH', '/api/admin/domains/:domain', async ({ request, env, params }) =>
 
     if (body.isDefault) {
       await env.DB.batch([
-        env.DB.prepare('UPDATE domains SET is_default = 0').run(),
+        env.DB.prepare('UPDATE domains SET is_default = 0'),
         env.DB.prepare('UPDATE domains SET is_default = 1, enabled = 1 WHERE domain = ?').bind(params.domain),
       ]);
     }
@@ -590,6 +620,11 @@ add('DELETE', '/api/admin/domains/:domain', async ({ request, env, params }) =>
     const domain = cleanText(params.domain, 120).toLowerCase();
     const row = await env.DB.prepare('SELECT * FROM domains WHERE domain = ?').bind(domain).first();
     if (!row) return fail('域名不存在', 404);
+
+    const leftEnabled = await env.DB.prepare(
+      'SELECT COUNT(*) AS n FROM domains WHERE enabled = 1 AND domain != ?',
+    ).bind(domain).first();
+    if (!leftEnabled?.n) return fail('至少要保留一个可用域名', 400);
 
     await env.DB.prepare('DELETE FROM domains WHERE domain = ?').bind(domain).run();
     // 删掉的正好是默认域名时，把最早添加的可用域名顶上去

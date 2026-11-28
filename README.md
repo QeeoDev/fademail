@@ -34,7 +34,7 @@
 - 🔔 **桌面通知** — 授权之后新邮件弹系统通知，标题还带未读数
 - 📝 **邮箱备注** — 给每个邮箱写备注，忘掉「这是注册啥用的」这种抓狂时刻
 - ➕ **加号别名** — `demo+任意标签@域名` 自动投递到 `demo@域名`，一个邮箱变无数个马甲
-- 🔐 **密码找回** — 创建时设个找回密码（全局唯一），换设备也能把邮箱领回来
+- 🔐 **密码找回** — 创建时设个密码，换设备用「地址 + 密码」领回邮箱
 - 🌐 **多域名支持** — `domains` 表统一管理，一个系统挂 N 个后缀随便切
 - 🛡️ **查看加固** — 正文服务端净化 + CSP 沙箱 + 图片默认拦截 + 附件强制下载
 - 🧑‍💼 **管理后台** — `/admin` 数据总览、邮箱 / 域名 / API Key 管理、活动日志一站搞定
@@ -86,9 +86,12 @@ Cloudflare 面板 → **Storage & Databases → D1 SQL Database → Create**，
 | `MAIL_DOMAINS` | 收信域名，逗号分隔 | `mail.example.com,fademail.example.com` |
 | `D1_DATABASE_ID` | 第二步的 ID | `xxxx` |
 | `SITE_PASSWORD` | 全站门禁密码 | 自己定一个，别用 123456 🙃 |
+| `ADMIN_INITIAL_PASSWORD` | 后台初始管理员密码（可选，建议设置） | 至少 8 位随机串 |
 
 选填：`WORKER_NAME`、`D1_DATABASE_NAME`（默认都叫 `fademail`）、`BRAND`、
 `DEFAULT_TTL_HOURS` / `MAX_TTL_HOURS`（默认 24 / 720）。
+不配置 `ADMIN_INITIAL_PASSWORD` 时，首次访问 `/admin` 会生成一个随机初始密码并打印到 Worker 日志，
+首次登录后必须改密才能使用其他管理功能。
 
 **第五步：点火**
 
@@ -123,8 +126,8 @@ npx wrangler login
 npm run db:init:remote
 
 # 7. 配 Secret
-npx wrangler secret put SITE_PASSWORD     # 全站门禁密码，不配则整站 503 装死
-npx wrangler secret put RECOVERY_SECRET   # 选填：不配则首次使用自动生成
+npx wrangler secret put SITE_PASSWORD           # 全站门禁密码，不配则整站 503 装死
+npx wrangler secret put ADMIN_INITIAL_PASSWORD  # 后台初始密码（至少 8 位；也可不配，首次访问随机生成）
 
 # 8. 起飞
 npm run deploy
@@ -160,13 +163,14 @@ CF_EMAIL_TOKEN=xxx CF_DNS_TOKEN=xxx ZONE_ID=yyy \
 
 只有 `https://你的站点域名/admin` 这一个入口，前台界面干干净净没有任何链接。
 
-1. 首次打开自动创建管理员：**初始 `admin` / `123456`**，直接登录
-2. 登录后第一件事：去「设置」**改账号改密码**（要验证当前密码），别偷懒
+1. 首次打开自动创建管理员 `admin`，密码来自 `ADMIN_INITIAL_PASSWORD`；未配置时生成随机密码并打印在 Worker 日志
+2. 首次登录后必须去「设置」改密；未改密前，除账号设置外的管理接口都会被服务端拒绝
 3. 同一页还能改站点名称、浏览器标题、站点图标 / 头像、站点地址、有效期预设和首页提示，保存立即生效
 4. 域名、活动记录、API Key 的「删除」都是真删除，没有吊销 / 停用的中间态
 
-密码 PBKDF2-SHA256 加盐存储；会话是 HttpOnly 签名 Cookie（12 小时）；
-写操作都要带 `x-admin-csrf` 头。命令行党也可以配 `ADMIN_TOKEN` 走令牌调接口。
+密码 PBKDF2-SHA256 加盐存储；会话是 HttpOnly 签名 Cookie（12 小时），改密后旧会话立即失效；
+写操作都要带 `x-admin-csrf` 头。命令行党也可以配 `ADMIN_TOKEN` 走令牌调接口；
+如设置 `ADMIN_TOKEN_EXPIRES_AT`（Unix 秒），令牌到期后自动失效。
 
 ---
 
@@ -188,8 +192,9 @@ CF_EMAIL_TOKEN=xxx CF_DNS_TOKEN=xxx ZONE_ID=yyy \
 | Secret | 必需？ | 说明 |
 |--------|--------|------|
 | `SITE_PASSWORD` | 推荐 | 全站门禁密码；**不配置时整站 503 锁死**——宁可装死也不裸奔。带 API Key 的 `/api/v1/*` 请求不需要门禁 Cookie，密钥由开放接口自己校验。本地开发写在 `.dev.vars`，默认 `123456` |
-| `RECOVERY_SECRET` | ⚪ | 找回密码的 HMAC 指纹密钥；不配则首次使用自动生成并写入 D1 |
-| `ADMIN_TOKEN` | ⚪ | 命令行调管理接口的令牌；不配也能用后台账号密码 |
+| `ADMIN_INITIAL_PASSWORD` | ⚪ | 后台初始密码（至少 8 位）；不配则首次访问随机生成并打印一次到 Worker 日志 |
+| `ADMIN_TOKEN` | ⚪ | 命令行调管理接口的令牌；不配也能用后台账号密码。建议同时设置 `ADMIN_TOKEN_EXPIRES_AT` |
+| `ADMIN_TOKEN_EXPIRES_AT` | ⚪ | `ADMIN_TOKEN` 的过期 Unix 时间戳；不配则不过期 |
 
 ---
 
@@ -233,10 +238,11 @@ npm run smoke                                 # 接口 / 安全 / 后台冒烟�
 指到 Worker，子域用脚本同步 MX/SPF 就行。
 
 **Q: 密码忘了怎么办？**
-邮箱没过期就用「找回密码」领回来；过期了就是焚了，找不回——这是特性，不是 bug。
+邮箱没过期就用「地址 + 密码」找回；过期了就是焚了，找不回——这是特性，不是 bug。
 
 **Q: 管理后台初始账号？**
-`admin` / `123456`，首次打开 `/admin` 自动创建。**登进去第一件事改密码**，再说一遍。
+账号 `admin`，密码来自 `ADMIN_INITIAL_PASSWORD`；未配置时首次访问 `/admin` 会生成随机密码并打印到 Worker 日志。
+**登进去第一件事改密码**，未改密前其他管理接口会被服务端拒绝。
 
 ---
 
@@ -293,7 +299,7 @@ GET    /api/mailboxes/{id}/messages      收件列表（含 total / unread）
 GET    /api/messages/{id}/html           沙箱渲染后的正文
 GET    /api/attachments/{id}             附件下载
 POST   /api/auth/login                   地址 + 密码登录
-POST   /api/auth/recover                 找回密码取回邮箱
+POST   /api/auth/recover                 地址 + 密码找回邮箱
 PATCH  /api/mailboxes/{id}               备注 / 延长有效期
 DELETE /api/mailboxes/{id}               销毁邮箱
 ```
@@ -318,8 +324,8 @@ DELETE /api/mailboxes/{id}               销毁邮箱
 5. **附件隔离**：只有位图能内联，SVG / HTML 一律强制下载还带独立 sandbox
 
 外围也没偷懒：全站严格 CSP + HSTS、CORS 只回显显式白名单、限流只认
-`cf-connecting-ip`（客户端可伪造的头一律不信）、找回密码指纹化存储且全局唯一
-（防撞库互见邮箱）、管理会话 HttpOnly 签名 Cookie + CSRF 标记、
+`cf-connecting-ip`（客户端可伪造的头一律不信）、找回密码按「地址 + 密码」校验
+（不再提供密码模糊匹配）、邮箱访问密钥改用短令牌、管理会话 HttpOnly 签名 Cookie + CSRF 标记、
 代码里零硬编码密钥。
 
 ---

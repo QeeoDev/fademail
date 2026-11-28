@@ -2,3 +2,6 @@
 # 线上通过 Worker Secret 配置：npx wrangler secret put SITE_PASSWORD
 # 注意：不配置 SITE_PASSWORD 时，线上全站会 503 锁死（fail closed）
 SITE_PASSWORD=123456
+
+# 可选：后台初始管理员密码；不配置则首次访问 /admin 时生成随机密码并打印到控制台
+ADMIN_INITIAL_PASSWORD=change-me-please

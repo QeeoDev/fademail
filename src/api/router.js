@@ -17,8 +17,9 @@ export function match(method, pathname) {
     let ok = true;
     for (let i = 0; i < r.segs.length; i++) {
       const s = r.segs[i];
-      if (s.startsWith(':')) params[s.slice(1)] = decodeURIComponent(segs[i]);
-      else if (s !== segs[i]) { ok = false; break; }
+      if (s.startsWith(':')) {
+        try { params[s.slice(1)] = decodeURIComponent(segs[i]); } catch { params[s.slice(1)] = segs[i]; }
+      } else if (s !== segs[i]) { ok = false; break; }
     }
     if (ok) return { handler: r.handler, params };
   }

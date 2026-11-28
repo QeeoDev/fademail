@@ -16,6 +16,15 @@ export async function handleApi(request, env, ctx, url) {
   if (request.method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: corsHeaders(request, env) });
   }
+
+  // JSON 请求体上限，避免用超大 JSON 消耗 Worker 内存/CPU
+  if (request.method !== 'GET' && /application\/json/i.test(request.headers.get('content-type') || '')) {
+    const len = parseInt(request.headers.get('content-length') || '0', 10);
+    if (Number.isFinite(len) && len > 1024 * 1024) {
+      return withCors(fail('请求体过大', 413), request, env);
+    }
+  }
+
   const hit = match(request.method, url.pathname);
   if (!hit) return withCors(fail('接口不存在', 404), request, env);
 
@@ -23,8 +32,9 @@ export async function handleApi(request, env, ctx, url) {
   try {
     res = await hit.handler({ request, env, ctx, params: hit.params, url });
   } catch (e) {
-    console.error('[api]', url.pathname, e && e.stack ? e.stack : e);
-    res = fail('服务器内部错误：' + (e.message || e), 500);
+    const rid = 'r' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    console.error('[api]', rid, url.pathname, e && e.stack ? e.stack : e);
+    res = fail('服务器内部错误，请稍后重试（' + rid + '）', 500);
   }
 
   const out = new Headers(res.headers);
