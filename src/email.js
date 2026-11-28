@@ -5,7 +5,7 @@
 import PostalMime from 'postal-mime';
 import { nowSec, randomId } from './lib.js';
 
-const MAX_RAW = 12 * 1024 * 1024;      // 原始邮件上限
+const MAX_RAW = 6 * 1024 * 1024;       // 原始邮件上限（免费版 CPU 下更稳）
 const MAX_ATTACH_EACH = 450 * 1024;    // 单个附件上限（D1 单行限制约 1MB）
 const MAX_ATTACH_TOTAL = 800 * 1024;   // 附件总量上限
 const MAX_ATTACH_COUNT = 50;           // 附件个数上限，避免一封邮件塞几千条 INSERT
